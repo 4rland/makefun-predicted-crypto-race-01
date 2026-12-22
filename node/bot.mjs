@@ -64,16 +64,27 @@ function curl(method, url, opts = {}) {
   if (opts.body !== undefined) args.push('-H', 'content-type: application/json');
   if (opts.auth) args.push('-H', 'authorization: Bearer ' + API_KEY);
   if (opts.body !== undefined) args.push('--data-binary', JSON.stringify(opts.body));
+  args.push('-w', '\n%{http_code}');
   args.push(url);
   const res = spawnSync('curl', args, { encoding: 'utf8', timeout: 25000 });
-  const text = (res.stdout || '').trim();
+  const raw = res.stdout || '';
+  let text = raw.trim();
+  let code = 0;
+  const cut = raw.lastIndexOf('\n');
+  if (cut >= 0) {
+    const tail = raw.slice(cut + 1).trim();
+    if (/^\d{3}$/.test(tail)) {
+      code = Number(tail);
+      text = raw.slice(0, cut).trim();
+    }
+  }
   let json = null;
   try {
     json = text ? JSON.parse(text) : null;
   } catch {
     json = null;
   }
-  return { status: res.status || 0, text, json, err: res.error ? String(res.error.message) : null };
+  return { status: code, text, json, err: res.error ? String(res.error.message) : null };
 }
 
 function api(method, path, body) {
@@ -242,23 +253,43 @@ function evaluate(s) {
 
 // ---- main loop -------------------------------------------------------------
 
+function cancelOrder(orderId) {
+  return api('DELETE', '/v1/orders/' + orderId);
+}
+
+function flattenSymbol(symbol, s) {
+  const have = heldQty(symbol);
+  if (!have || have <= 0) return true;
+  const sell = placeMarket(s, symbol, 'sell', have * (1 - 1e-6));
+  if (!sell) return false;
+  return Boolean(waitFill(String(sell.id)));
+}
+
 function bootstrap(s) {
   while (s.bootstrap_trips < BOOTSTRAP_TRIPS) {
     const def = SYMBOLS[0];
     const price = lastPrice(def.kraken);
     if (!price) return;
+    // never stack: sell any leftover holding before opening the next leg
+    if ((heldQty(def.sym) || 0) > 0 && !flattenSymbol(def.sym, s)) return;
     const qty = Number((BOOTSTRAP_NOTIONAL / price).toFixed(8));
     const buy = placeMarket(s, def.sym, 'buy', qty);
     if (!buy) return;
     const filled = waitFill(String(buy.id));
-    if (!filled) return;
+    if (!filled) {
+      cancelOrder(String(buy.id));
+      flattenSymbol(def.sym, s);
+      return;
+    }
     const have = heldQty(def.sym);
     if (!have || have <= 0) return;
-    const sellQty = Math.min(have, Number(filled.filled_qty || qty)) * (1 - 1e-6);
-    const sell = placeMarket(s, def.sym, 'sell', sellQty);
+    const sell = placeMarket(s, def.sym, 'sell', have * (1 - 1e-6));
     if (!sell) return;
     const sold = waitFill(String(sell.id));
-    if (!sold) return;
+    if (!sold) {
+      cancelOrder(String(sell.id));
+      return;
+    }
     s.bootstrap_trips += 1;
     s.stats.fills_seen += 2;
     saveState(s);
@@ -307,6 +338,10 @@ function manageOpen(s, price) {
 }
 
 function maybeEnter(s, equity) {
+  // never open a new position while anything is still held (e.g. a stray position)
+  for (const d of SYMBOLS) {
+    if ((heldQty(d.sym) || 0) > 0) return;
+  }
   const now = new Date();
   const minutesIntoHalf = (now.getUTCHours() % 12) * 60 + now.getUTCMinutes();
   if (minutesIntoHalf > 12 * 60 - 15) return; // do not open into a split boundary
