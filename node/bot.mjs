@@ -48,6 +48,9 @@ const SYMBOLS = [
   { sym: 'SOL-USD', kraken: 'SOLUSD' },
 ];
 
+// venue min_qty per instrument — anything below is unsellable dust, not a position
+const MIN_QTY = { 'BTC-USD': 0.00006, 'ETH-USD': 0.002, 'SOL-USD': 0.05 };
+
 function log(event, data = {}) {
   const line = JSON.stringify({ ts: new Date().toISOString(), event, ...data });
   console.log(line);
@@ -145,7 +148,8 @@ function heldQty(symbol) {
     if ((it.symbol || '') !== symbol) continue;
     qty += Number(it.qty || it.quantity || 0);
   }
-  return qty;
+  const min = MIN_QTY[symbol] || 0;
+  return qty < min ? 0 : qty;
 }
 
 function nextClientOrderId(s) {
@@ -260,7 +264,7 @@ function cancelOrder(orderId) {
 function flattenSymbol(symbol, s) {
   const have = heldQty(symbol);
   if (!have || have <= 0) return true;
-  const sell = placeMarket(s, symbol, 'sell', have * (1 - 1e-6));
+  const sell = placeMarket(s, symbol, 'sell', have);
   if (!sell) return false;
   return Boolean(waitFill(String(sell.id)));
 }
@@ -283,7 +287,7 @@ function bootstrap(s) {
     }
     const have = heldQty(def.sym);
     if (!have || have <= 0) return;
-    const sell = placeMarket(s, def.sym, 'sell', have * (1 - 1e-6));
+    const sell = placeMarket(s, def.sym, 'sell', have);
     if (!sell) return;
     const sold = waitFill(String(sell.id));
     if (!sold) {
@@ -316,7 +320,7 @@ function manageOpen(s, price) {
   if (!stop && !target && !stale && !trendGone) return false;
 
   const have = heldQty(p.symbol);
-  const qty = Math.min(have === null ? p.qty : have, p.qty) * (1 - 1e-6);
+  const qty = Math.min(have === null ? p.qty : have, p.qty);
   const reason = stop ? 'stop' : target ? 'target' : stale ? 'timeout' : 'trend_break';
   const order = qty > 0 ? placeMarket(s, p.symbol, 'sell', qty) : null;
   const done = order ? waitFill(String(order.id)) : null;
